@@ -1,9 +1,12 @@
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
 #define WIN32_LEAN_AND_MEAN
 #define JSMN_STATIC
 #define JSMN_STRICT
 #include <windows.h>
 #include <shellapi.h>
 #include <stdint.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +26,7 @@ typedef struct {
 typedef struct {
     QuotaWindow week, hour;
     int credits;
+    int64_t expires_at;
     WCHAR error[80];
 } Quota;
 
@@ -47,11 +51,12 @@ static Quota empty_quota(void) {
 /* 只遍历当前对象的直接字段，跳过整个子树，避免混入其他额度桶。 */
 static int member(const Json *json, int object, const char *key) {
     if (object < 0 || json->tokens[object].type != JSMN_OBJECT) return -1;
+    size_t length = strlen(key);
     for (int i = object + 1; i + 1 < json->count && json->tokens[i].start < json->tokens[object].end;) {
         const jsmntok_t *token = &json->tokens[i];
         int value = i + 1;
-        if ((size_t)(token->end - token->start) == strlen(key) &&
-            memcmp(json->text + token->start, key, strlen(key)) == 0) return value;
+        if ((size_t)(token->end - token->start) == length &&
+            memcmp(json->text + token->start, key, length) == 0) return value;
         i = value + 1;
         while (i < json->count && json->tokens[i].start < json->tokens[value].end) ++i;
     }
@@ -70,6 +75,48 @@ static int64_t number(const Json *json, int index) {
     char *end;
     int64_t value = strtoll(text, &end, 10);
     return end != text && *end == '\0' ? value : -1;
+}
+
+/* 明细查询超时时，只沿用同一账号、相同次数的有效日期。 */
+static void read_credits(const Json *json, int result, Quota *quota) {
+    static char previous_account[128];
+    static int previous_count;
+    static int64_t previous_expiry;
+    int summary = member(json, result, "rateLimitResetCredits");
+    int64_t count = number(json, member(json, summary, "availableCount"));
+    if (count >= 0 && count <= INT32_MAX) quota->credits = (int)count;
+    if (quota->credits <= 0) {
+        previous_expiry = 0;
+        return;
+    }
+
+    char account[sizeof(previous_account)] = {0};
+    int id = member(json, result, "accountId");
+    if (id >= 0 && json->tokens[id].type == JSMN_STRING) {
+        size_t length = json->tokens[id].end - json->tokens[id].start;
+        if (length < sizeof(account)) memcpy(account, json->text + json->tokens[id].start, length);
+    }
+    int array = member(json, summary, "credits");
+    int64_t now = time(NULL);
+    if (array < 0 || json->tokens[array].type != JSMN_ARRAY) {
+        if (account[0] && strcmp(account, previous_account) == 0 &&
+            count == previous_count && previous_expiry > now) quota->expires_at = previous_expiry;
+    } else {
+        /* 多次重置只显示最早到期且仍可使用的一次。 */
+        for (int i = array + 1; i < json->count && json->tokens[i].start < json->tokens[array].end;) {
+            int status = member(json, i, "status");
+            if (status >= 0 && json->tokens[status].end - json->tokens[status].start == 9 &&
+                memcmp(json->text + json->tokens[status].start, "available", 9) == 0) {
+                int64_t date = number(json, member(json, i, "expiresAt"));
+                if (date > now && (!quota->expires_at || date < quota->expires_at)) quota->expires_at = date;
+            }
+            int end = json->tokens[i++].end;
+            while (i < json->count && json->tokens[i].start < end) ++i;
+        }
+    }
+    strcpy(previous_account, account);
+    previous_count = quota->credits;
+    previous_expiry = quota->expires_at;
 }
 
 /* 0 表示通知或其他请求的回复；1 表示成功；-1 表示协议或服务错误。 */
@@ -120,46 +167,88 @@ static int parse_reply(const char *text, int id, Quota *quota) {
         target->remaining = used >= 100 ? 0 : 100 - (int)used;
         target->resets_at = number(&json, member(&json, window, "resetsAt"));
     }
-    int credits = member(&json, result, "rateLimitResetCredits");
-    int64_t count = number(&json, member(&json, credits, "availableCount"));
-    if (count >= 0 && count <= INT32_MAX) quota->credits = (int)count;
+    read_credits(&json, result, quota);
     return 1;
 }
 
-/* 与确认的预览使用完全相同的 32px 点阵，两行独立居中。 */
-static void render_pixels(uint32_t pixels[1024], const Quota *quota) {
-    static const unsigned char glyphs[11][5] = {
-        {7,5,5,5,7}, {2,6,2,2,7}, {7,1,7,4,7}, {7,1,7,1,7}, {5,5,7,1,1},
-        {7,4,7,1,7}, {7,4,7,5,7}, {7,1,2,2,2}, {7,5,7,5,7}, {7,5,7,1,7}, {0,0,2,0,0}
+/* 数字采用本地点阵。每个字形宽 8 位、高 10 行，去掉两侧留白后整行居中。 */
+static void draw_line(uint32_t *pixels, int width, int height, int value) {
+    static const unsigned char glyphs[10][10] = {
+        {60,66,66,70,74,82,98,66,66,60},
+        {8,24,40,8,8,8,8,8,8,62},
+        {60,66,66,2,4,8,16,32,64,126},
+        {60,66,66,2,28,2,2,66,66,60},
+        {2,6,10,18,34,66,126,2,2,2},
+        {126,64,64,64,124,2,2,2,66,60},
+        {28,32,64,64,124,66,66,66,66,60},
+        {126,2,2,4,4,8,8,16,16,16},
+        {60,66,66,66,60,66,66,66,66,60},
+        {60,66,66,66,66,62,2,2,4,56}
     };
-    for (int i = 0; i < 1024; ++i) pixels[i] = 0xff000000;
-    int values[] = {quota->week.remaining, quota->hour.remaining};
-    for (int line = 0; line < 2; ++line) {
-        char text[4];
-        if (values[line] < 0) strcpy(text, "...");
-        else snprintf(text, sizeof(text), "%d", values[line]);
-        int length = (int)strlen(text), advance = values[line] < 0 ? 4 : 8;
-        int left = (32 - ((length - 1) * advance + 6)) / 2, top = 4 + line * 14;
-        for (int digit = 0; digit < length; ++digit) {
-            int glyph = text[digit] == '.' ? 10 : text[digit] - '0';
-            for (int y = 0; y < 5; ++y) for (int x = 0; x < 3; ++x) {
-                if (!(glyphs[glyph][y] & (4 >> x))) continue;
-                for (int dy = 0; dy < 2; ++dy) for (int dx = 0; dx < 2; ++dx)
-                    pixels[(top + y * 2 + dy) * 32 + left + digit * advance + x * 2 + dx] = 0xffffffff;
-            }
-        }
+    if (value < 0) {
+        int dot = MulDiv(2, width, 24), gap = MulDiv(1, width, 24);
+        int left = (width + 1 - 3 * dot - 2 * gap) / 2;
+        int top = (height - dot) / 2;
+        for (int i = 0; i < 3; ++i, left += dot + gap)
+            for (int y = 0; y < dot; ++y)
+                memset(pixels + (top + y) * width + left, 0xff, dot * sizeof(*pixels));
+        return;
+    }
+
+    uint32_t rows[10] = {0}, columns = 0;
+    int shift = 0;
+    do {
+        const unsigned char *digit = glyphs[value % 10];
+        for (int y = 0; y < 10; ++y) rows[y] |= (uint32_t)digit[y] << shift;
+        shift += 8;
+        value /= 10;
+    } while (value);
+    for (int y = 0; y < 10; ++y) columns |= rows[y];
+    int high = 31, low = 0;
+    while (!(columns & (1u << high))) --high;
+    while (!(columns & (1u << low))) ++low;
+    int span = high - low + 1;
+    int size = MulDiv(span, width, 24);
+    int left = (width + 1 - size) / 2;
+
+    /* 缩小时合并覆盖范围内的笔画，避免细线消失。 */
+    uint32_t masks[size];
+    for (int x = 0; x < size; ++x) {
+        int start = x * span / size, stop = (x + 1) * span / size;
+        if (stop == start) ++stop;
+        masks[x] = ((1u << (stop - start)) - 1) << (high + 1 - stop);
+    }
+    for (int y = 0; y < height; ++y) {
+        int from = y * 10 / height, end = (y + 1) * 10 / height;
+        uint32_t row = rows[from];
+        for (int j = from + 1; j < end; ++j) row |= rows[j];
+        uint32_t *line = pixels + y * width + left;
+        for (int x = 0; x < size; ++x)
+            if (row & masks[x]) line[x] = 0xffffffff;
     }
 }
 
+static void render_pixels(uint32_t *pixels, int width, int height, const Quota *quota) {
+    for (int i = 0; i < width * height; ++i) pixels[i] = 0xff000000;
+    int half = height / 2;
+    draw_line(pixels + width, width, half - 2, quota->hour.remaining);
+    draw_line(pixels + (half + 1) * width, width, half - 2, quota->week.remaining);
+}
+
 static HICON create_icon(const Quota *quota) {
-    BITMAPINFO info = {.bmiHeader = {.biSize = sizeof(BITMAPINFOHEADER), .biWidth = 32,
-        .biHeight = -32, .biPlanes = 1, .biBitCount = 32, .biCompression = BI_RGB}};
+    UINT dpi = GetDpiForSystem();
+    int width = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+    int height = GetSystemMetricsForDpi(SM_CYSMICON, dpi);
+    if (width < 8 || height < 8) return NULL;
+    BITMAPINFO info = {.bmiHeader = {.biSize = sizeof(BITMAPINFOHEADER), .biWidth = width,
+        .biHeight = -height, .biPlanes = 1, .biBitCount = 32, .biCompression = BI_RGB}};
     void *pixels;
     HBITMAP color = CreateDIBSection(NULL, &info, DIB_RGB_COLORS, &pixels, NULL, 0);
     if (!color) return NULL;
-    render_pixels(pixels, quota);
-    unsigned char mask_bits[128] = {0};
-    HBITMAP mask = CreateBitmap(32, 32, 1, 1, mask_bits);
+    render_pixels(pixels, width, height, quota);
+    unsigned char *bits = calloc((width + 15) / 16 * 2, height);
+    HBITMAP mask = bits ? CreateBitmap(width, height, 1, 1, bits) : NULL;
+    free(bits);
     ICONINFO icon = {.fIcon = TRUE, .hbmMask = mask, .hbmColor = color};
     HICON result = mask ? CreateIconIndirect(&icon) : NULL;
     if (mask) DeleteObject(mask);
@@ -179,12 +268,16 @@ static void reset_text(int64_t seconds, WCHAR text[32]) {
 }
 
 static void tooltip_text(const Quota *quota, WCHAR text[128]) {
-    WCHAR week[32], hour[32], credits[24];
+    WCHAR week[32], hour[32], credits[48];
     reset_text(quota->week.resets_at, week);
     reset_text(quota->hour.resets_at, hour);
     if (quota->credits < 0) wcscpy(credits, L"...");
-    else swprintf(credits, ARRAY_COUNT(credits), L"%d 次", quota->credits);
-    swprintf(text, 128, L"week：%ls\n5 h：%ls\n可用重置：%ls%ls%.*ls", week, hour, credits,
+    else if (quota->expires_at > 0) {
+        int64_t left = quota->expires_at - time(NULL);
+        if (left >= 86400) swprintf(credits, ARRAY_COUNT(credits), L"%d 次(#%lld)", quota->credits, (long long)(left / 86400));
+        else swprintf(credits, ARRAY_COUNT(credits), L"%d 次%ls", quota->credits, left > 0 ? L"(#<1)" : L"");
+    } else swprintf(credits, ARRAY_COUNT(credits), L"%d 次", quota->credits);
+    swprintf(text, 128, L"5 h：%ls\nweek：%ls\n可用重置：%ls%ls%.*ls", hour, week, credits,
         quota->error[0] ? L"（" : L"", 35, quota->error);
     if (quota->error[0]) wcscat(text, L"）");
 }
@@ -355,6 +448,52 @@ static LSTATUS set_startup(BOOL enabled) {
     return status;
 }
 
+// 按窗口所属进程筛选，避免通知其他应用。
+static BOOL is_chatgpt(HWND window) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return FALSE;
+    WCHAR path[1024];
+    DWORD length = ARRAY_COUNT(path);
+    BOOL found = QueryFullProcessImageNameW(process, 0, path, &length);
+    CloseHandle(process);
+    if (!found) return FALSE;
+    while (length && path[length - 1] != L'\\') --length;
+    return lstrcmpiW(path + length, L"ChatGPT.exe") == 0;
+}
+
+// 仅在用户选择修复时执行，等待系统重新登记图标。
+static int repair_tray(void) {
+    HWND window = NULL;
+    do {
+        window = FindWindowExW(NULL, window, L"OwlElectron_NotifyIconHostWindow", NULL);
+        if (!window) return 2;
+    } while (!is_chatgpt(window));
+
+    DWORD_PTR result;
+    if (!taskbar_created || !SendMessageTimeoutW(window, taskbar_created, 0, 0, SMTO_ABORTIFHUNG, 3000, &result))
+        return 3;
+
+    NOTIFYICONIDENTIFIER icon = { sizeof(icon), NULL, 0,
+        {0xe5768d8b, 0x6936, 0x4f45, {0xb1,0xad,0x4c,0x5f,0xb4,0x14,0xcb,0x35}} };
+    RECT rect;
+    for (int i = 0; i < 15; ++i) {
+        if (Shell_NotifyIconGetRect(&icon, &rect) == S_OK) return 0;
+        Sleep(200);
+    }
+    return 4;
+}
+
+static void show_repair_result(HWND owner) {
+    int code = repair_tray();
+    LPCWSTR text = code == 0 ? L"Windows 已确认 ChatGPT 托盘图标。若未显示，请查看任务栏的折叠菜单。" :
+                   code == 2 ? L"找不到 ChatGPT 托盘窗口，请先打开 ChatGPT 桌面版。" :
+                   code == 3 ? L"未能通知 ChatGPT 刷新托盘图标。" :
+                               L"刷新后，Windows 仍未检测到 ChatGPT 托盘图标。";
+    MessageBoxW(owner, text, L"修复托盘", MB_OK | (code ? MB_ICONWARNING : MB_ICONINFORMATION));
+}
+
 static void show_menu(HWND window) {
     POINT cursor;
     GetCursorPos(&cursor);
@@ -363,12 +502,14 @@ static void show_menu(HWND window) {
     HMENU menu = CreatePopupMenu();
     BOOL enabled = startup_enabled();
     AppendMenuW(menu, MF_STRING | (enabled ? MF_CHECKED : 0), 1, L"开机启动");
+    AppendMenuW(menu, MF_STRING, 3, L"修复托盘");
     AppendMenuW(menu, MF_STRING, 2, L"退出");
     SetForegroundWindow(window);
     UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, cursor.x, cursor.y, 0, window, NULL);
     DestroyMenu(menu);
     PostMessageW(window, WM_NULL, 0, 0);
-    if (command == 2) DestroyWindow(window);
+    if (command == 3) show_repair_result(window);
+    else if (command == 2) DestroyWindow(window);
     else if (command == 1) {
         LSTATUS status = set_startup(!enabled);
         if (status != ERROR_SUCCESS) {
@@ -393,7 +534,9 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
     case WM_TIMER: start_refresh(); return 0;
     case WM_QUOTA: {
         CloseHandle(worker); worker = NULL;
-        if (displayed.week.remaining != pending.week.remaining || displayed.hour.remaining != pending.hour.remaining) {
+        BOOL changed = displayed.week.remaining != pending.week.remaining ||
+                       displayed.hour.remaining != pending.hour.remaining;
+        if (changed) {
             HICON icon = create_icon(&pending);
             if (!icon) {
                 MessageBoxW(window, L"额度图标创建失败。", L"Tiny", MB_ICONERROR);
@@ -403,7 +546,10 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LP
             DestroyIcon(tray.hIcon); tray.hIcon = icon;
         }
         displayed = pending;
-        tooltip_text(&pending, tray.szTip);
+        WCHAR tip[128];
+        tooltip_text(&pending, tip);
+        if (!changed && wcscmp(tray.szTip, tip) == 0) return 0;
+        wcscpy(tray.szTip, tip);
         Shell_NotifyIconW(NIM_MODIFY, &tray);
         return 0;
     }
@@ -458,3 +604,4 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command, int s
     return result < 0 ? 1 : 0;
 }
 #endif
+

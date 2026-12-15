@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if (-not $ZigPath) {
     $compiler = Get-Command zig -ErrorAction SilentlyContinue
-    if (-not $compiler) { throw 'Provide -ZigPath pointing to zig.exe (tested with Zig 0.17.0).' }
+    if (-not $compiler) { throw 'Provide -ZigPath pointing to zig.exe (tested with Zig 0.13.0).' }
     $ZigPath = $compiler.Source
 }
 $OutputPath = [IO.Path]::GetFullPath($OutputPath)
